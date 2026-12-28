@@ -23,22 +23,53 @@ def idle(func):
 
 
 _sock = None
+_sock_lock = threading.Lock()
+CLICK_SOCKET_PATH = "/run/etap/eta-right-click/click.sock"
+
+
 def _connect_sock():
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect(CLICK_SOCKET_PATH)
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+    return sock
+
+
+def _close_sock_locked():
     global _sock
-    _sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    _sock.connect("/run/etap/eta-right-click/click.sock")
+    sock = _sock
+    _sock = None
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
 
 def send_ev(etype, ecode, evalue):
-    if _sock is None:
-        _connect_sock()
-    try:
-        if etype in e.ecodes:
-            etype = e.ecodes[etype]
-        if ecode in e.ecodes:
-            ecode = e.ecodes[ecode]
-        _sock.sendall(struct.pack('iii', int(etype), int(ecode), int(evalue)))
-    except Exception as exc:
-        print(f"eta-click socket error: {exc}")
+    global _sock
+    if etype in e.ecodes:
+        etype = e.ecodes[etype]
+    if ecode in e.ecodes:
+        ecode = e.ecodes[ecode]
+    payload = struct.pack('iii', int(etype), int(ecode), int(evalue))
+    with _sock_lock:
+        if _sock is None:
+            try:
+                _sock = _connect_sock()
+            except Exception as exc:
+                print(f"eta-click socket error: {exc}")
+                return
+        try:
+            _sock.sendall(payload)
+        except Exception as exc:
+            print(f"eta-click socket error: {exc}")
+            _close_sock_locked()
 
 def set_service_status(status=False):
     service = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

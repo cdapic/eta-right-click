@@ -15,6 +15,8 @@ import traceback
 from gi.repository import GLib
 from evdev import UInput, InputDevice, ecodes as e
 
+from device_select import is_supported_touchscreen
+from gesture import CoordinateMapper, GestureConfig, GestureStateMachine
 from netlink import NetlinkSocket
 from util import asynchronous, send_ev
 
@@ -63,6 +65,38 @@ agent_connections = []
 agent_connection_lock = threading.Lock()
 agent_query_lock = threading.Lock()
 
+devices = set()
+devices_lock = threading.Lock()
+discovery_lock = threading.Lock()
+
+
+def is_device_active(fd_path):
+    if not fd_path:
+        return False
+    with devices_lock:
+        return fd_path in devices
+
+
+def add_device_path(fd_path):
+    if not fd_path:
+        return False
+    with devices_lock:
+        if fd_path in devices:
+            return False
+        devices.add(fd_path)
+        return True
+
+
+def remove_device_path(fd_path):
+    if not fd_path:
+        return False
+    with devices_lock:
+        if fd_path in devices:
+            devices.remove(fd_path)
+            return True
+        return False
+
+
 def _set_agent_connection(connection):
     with agent_connection_lock:
         agent_connections.append(connection)
@@ -107,11 +141,15 @@ def query_agent(x, y, max_x, max_y, timeout=0.25):
                 return window
         return None
 
-def is_ignored_window(dev):
-    x, y = int(dev.pos[0]), int(dev.pos[1])
-    max_x, max_y = int(dev.abs_max[0]), int(dev.abs_max[1])
+def is_ignored_window(dev, x=None, y=None, max_x=None, max_y=None):
+    if x is None or y is None:
+        x, y = dev.pos[0], dev.pos[1]
+    if max_x is None:
+        max_x = dev.abs_max[0]
+    if max_y is None:
+        max_y = dev.abs_max[1]
 
-    window = query_agent(x, y, max_x, max_y)
+    window = query_agent(int(x), int(y), int(max_x), int(max_y))
     debug_log("window", window)
     if not isinstance(window, dict):
         return False
@@ -153,15 +191,25 @@ def _socket_server():
         connection, client_address = server.accept()
         threading.Thread(target=_handler, args=(connection, client_address,)).start()
 
-threading.Thread(target=_socket_server).start()
+
+def build_coordinate_mapper(dev, env=None):
+    absinfo = {}
+    for code in (e.ABS_X, e.ABS_Y, e.ABS_MT_POSITION_X, e.ABS_MT_POSITION_Y):
+        try:
+            info = dev.absinfo(code)
+        except Exception:
+            continue
+        if info is not None:
+            absinfo[code] = info
+    return CoordinateMapper.from_absinfo(absinfo, env=env)
+
 
 class Device:
 
-    def __init__(self, dev):
+    def __init__(self, dev, fd_path=None, mapper=None, state_machine=None, ignore_window=None):
         self.dev = dev
         self.ui = None
-        self.fd_path = None
-        self.abs_max = [dev.absinfo(e.ABS_X).max, dev.absinfo(e.ABS_Y).max]
+        self.fd_path = fd_path
         self.pos_begin = [-1, -1]
         self.pos = [-1, -1]
         self.cur_event = []
@@ -171,6 +219,48 @@ class Device:
         self.num_of_touch = 0
         self.ev_time = time.time()
         self.event_id = 0
+
+        self._grabbed = False
+        self._closed = False
+        self._exit_scheduled = False
+        self._state_lock = threading.RLock()
+        self._cleanup_lock = threading.Lock()
+        self._timeout_source_id = None
+        self._press_time = None
+
+        if mapper is None:
+            mapper = build_coordinate_mapper(dev)
+        self.mapper = mapper
+        self.abs_max = [self.mapper.x_range[1], self.mapper.y_range[1]]
+
+        if state_machine is None:
+            state_machine = GestureStateMachine(
+                self.mapper,
+                GestureConfig(threshold=float(THRESHOLD), tap=EVENT_TAP),
+                ignore_window=ignore_window or self._query_ignored_window,
+            )
+        self.machine = state_machine
+
+    def _query_ignored_window(self, raw_x, raw_y):
+        xmin, xmax = self.mapper.x_range
+        ymin, ymax = self.mapper.y_range
+        if xmax > xmin:
+            x = raw_x - xmin
+            max_x = xmax - xmin
+        else:
+            x = raw_x
+            max_x = xmax
+        if ymax > ymin:
+            y = raw_y - ymin
+            max_y = ymax - ymin
+        else:
+            y = raw_y
+            max_y = ymax
+        if max_x <= 0:
+            max_x = 1
+        if max_y <= 0:
+            max_y = 1
+        return is_ignored_window(self, x=x, y=y, max_x=max_x, max_y=max_y)
 
     def do_event_config(self, conf):
         debug_log(conf)
@@ -184,31 +274,141 @@ class Device:
             threading.Thread(target=subprocess.run, args=(["sh", "-c", conf[6:]],)).start()
         return False
 
+    def _ungrab_locked(self):
+        if not self._grabbed:
+            return
+        try:
+            self.dev.ungrab()
+        except Exception as err:
+            debug_log(f"Device ungrab failed: {err}")
+        finally:
+            self._grabbed = False
+
+    def _close_ui_locked(self):
+        ui = self.ui
+        self.ui = None
+        if ui is None:
+            return
+        try:
+            ui.close()
+        except Exception as err:
+            debug_log(f"Failed to close UInput: {err}")
+
     def reset_handler(self):
-        cap = self.dev.capabilities()
-        del cap[0]
-        cap[e.EV_KEY] += [e.BTN_RIGHT, e.BTN_LEFT]
-        if self.ui:
+        with self._state_lock:
+            if self._closed:
+                return
+            cap = self.dev.capabilities()
+            cap = {
+                key: list(value) if isinstance(value, (list, tuple)) else value
+                for key, value in cap.items()
+            }
+            cap.pop(e.EV_SYN, None)
+            cap.pop(0, None)
+            keys = cap.get(e.EV_KEY)
+            if keys is None:
+                keys = []
+                cap[e.EV_KEY] = keys
+            for btn in (e.BTN_RIGHT, e.BTN_LEFT):
+                if btn not in keys:
+                    keys.append(btn)
+
+            old_ui = self.ui
+            self._ungrab_locked()
+            if old_ui is not None:
+                self.ui = None
+                try:
+                    old_ui.close()
+                except Exception as err:
+                    debug_log(f"Failed to close UInput: {err}")
+
+            new_ui = UInput(
+                cap,
+                name=f"Amogus device ({self.dev.name})",
+                phys="",
+                vendor=0x31,
+                product=0x31,
+            )
+            self.ui = new_ui
             if EVENT_FILTER:
-                self.dev.ungrab()
-            self.ui.close()
-            del self.ui
-        self.ui = UInput(
-            cap,
-            name=f"Amogus device ({self.dev.name})",
-            phys="",
-            vendor=0x31,
-            product=0x31,
-        )
-        if EVENT_FILTER:
-            self.dev.grab()
+                self.dev.grab()
+                self._grabbed = True
+
+    def cleanup(self):
+        with self._cleanup_lock:
+            with self._state_lock:
+                already_closed = self._closed
+                if not already_closed:
+                    self._closed = True
+                    self._cancel_hold_timer_locked()
+                    self._ungrab_locked()
+                    self._close_ui_locked()
+            if not already_closed:
+                try:
+                    self.dev.close()
+                except Exception as err:
+                    debug_log(f"Failed to close input device: {err}")
+        removed = remove_device_path(self.fd_path)
+        if removed:
+            debug_log(f"Device removed {self.fd_path}")
+
+    def _cleanup_and_notify(self):
+        self.cleanup()
+        with self._state_lock:
+            if self._exit_scheduled:
+                return
+            self._exit_scheduled = True
+            handler = self.exit_handler
+        if handler is None:
+            return
+        try:
+            GLib.idle_add(_invoke_exit_handler, handler, self)
+        except Exception:
+            _invoke_exit_handler(handler, self)
+
+    def _cancel_hold_timer_locked(self):
+        source_id = self._timeout_source_id
+        self._timeout_source_id = None
+        if source_id is None:
+            return
+        try:
+            GLib.source_remove(source_id)
+        except Exception:
+            pass
+
+    def _schedule_hold_timer_locked(self, generation):
+        self._cancel_hold_timer_locked()
+        self._press_time = time.time()
+        try:
+            timeout_ms = int(TIMEOUT)
+            if timeout_ms < 0:
+                timeout_ms = 0
+            self._timeout_source_id = GLib.timeout_add(
+                timeout_ms, self._on_hold_timeout, generation
+            )
+        except Exception as err:
+            debug_log(f"Failed to schedule hold timer: {err}")
+
+    def _on_hold_timeout(self, generation):
+        try:
+            with self._state_lock:
+                self._timeout_source_id = None
+                if self._closed:
+                    return False
+                output = self.machine.on_hold_timeout(generation)
+                self._apply_output_locked(output)
+        except Exception:
+            debug_log(f"Hold timeout failed {traceback.format_exc()}")
+        return False
 
     @asynchronous
     def do_click(self, btn):
         if self.pos[0] < 0 or self.pos[1] < 0:
             return
-        x = int((3840*self.pos[0]) / self.abs_max[0])
-        y = int((2160*self.pos[1]) / self.abs_max[1])
+        mapped = self.mapper.map_point(self.pos)
+        if mapped is None:
+            return
+        x, y = mapped
         delay = random.random()*0.02 + 0.02
         send_ev(e.EV_ABS, e.ABS_X, x)
         send_ev(e.EV_ABS, e.ABS_Y, y)
@@ -219,6 +419,56 @@ class Device:
         time.sleep(delay)
         send_ev(e.EV_KEY, btn, 0)
         send_ev(0, 0, 0)
+
+    def _replay_frames_locked(self, frames):
+        if not EVENT_FILTER:
+            return
+        ui = self.ui
+        if ui is None:
+            return
+        last_ts = None
+        for frame in frames:
+            if DELAY_MODE and frame.timestamp is not None:
+                if last_ts is not None:
+                    delay = frame.timestamp - last_ts
+                    if delay > 0:
+                        time.sleep(delay)
+                last_ts = frame.timestamp
+            for ev in frame.events:
+                ui.write_event(ev)
+            ui.syn()
+
+    def _handle_action_locked(self, action):
+        if action == "hold":
+            self.lock = True
+            debug_log('event::hold')
+            self.do_event_config(EVENT_HOLD)
+        elif action == "release":
+            self.lock = False
+            debug_log('event::release')
+            held_for = None
+            if self._press_time is not None:
+                held_for = time.time() - self._press_time
+            self.do_event_config(EVENT_RELEASE)
+            if held_for is not None and held_for > 10:
+                debug_log("reset")
+                self.reset_handler()
+        elif action == "tap":
+            debug_log("event::tap")
+            self.do_event_config(EVENT_TAP)
+
+    def _apply_output_locked(self, output):
+        if output.cancel_timer:
+            self._cancel_hold_timer_locked()
+        if output.frames:
+            self._replay_frames_locked(output.frames)
+        if output.start_timer is not None:
+            self._schedule_hold_timer_locked(output.start_timer)
+        position = output.position if output.position is not None else self.machine.position
+        if position is not None:
+            self.pos = [int(position[0]), int(position[1])]
+        for action in output.actions:
+            self._handle_action_locked(action)
 
     def release_click_handler(self):
         debug_log('event::release')
@@ -231,76 +481,14 @@ class Device:
         debug_log('event::hold')
         self.do_event_config(EVENT_HOLD)
 
-
     def tap_handler(self):
         debug_log("event::tap")
         if self.do_event_config(EVENT_TAP):
-            self.do_event('tap')
-
-
-    def is_pressed(self, evs):
-        for ev in evs:
-            if ev.type == e.EV_ABS and ev.code == e.ABS_MT_TRACKING_ID and ev.value != -1:
-                return True
-            if ev.type == e.EV_KEY and ev.value == 1 and ev.code in (e.BTN_LEFT, e.BTN_TOUCH):
-                return True
-        return False
-
-    def get_event_pos(self):
-        for ev in self.cur_event:
-            if ev.code in (e.BTN_LEFT, e.BTN_TOUCH):
-                self.pos[0] = self.dev.absinfo(e.ABS_X).value
-                self.pos[1] = self.dev.absinfo(e.ABS_Y).value
-            if ev.code == e.ABS_MT_POSITION_X:
-                self.pos[0] = ev.value
-            if ev.code == e.ABS_MT_POSITION_Y:
-                self.pos[1] = ev.value
-
-    def is_multi_touch(self, evs):
-        count = 0
-        slot_detect = False
-        for ev in evs:
-            if (ev.type == e.EV_ABS and ev.code == e.ABS_MT_SLOT):
-                slot_detect = True
-                break
-            if (ev.type == e.EV_ABS and ev.code == e.ABS_MT_TRACKING_ID):
-                if ev.value > 0:
-                    count += 1
-                else:
-                    count -= 1
-        return count > 1 or slot_detect
-
-    def is_released(self, evs):
-        for ev in evs:
-            if ev.type == e.EV_ABS and ev.code == e.ABS_MT_TRACKING_ID and ev.value == -1:
-                return True
-            if ev.type == e.EV_KEY and ev.value == 0 and ev.code in (e.BTN_LEFT, e.BTN_TOUCH):
-                return True
-        return False
-
-    def is_move(self, evs):
-        for ev in evs:
-            if ev.type == e.EV_ABS and ev.code in (
-                e.ABS_X, e.ABS_Y, e.ABS_MT_POSITION_X, e.ABS_MT_POSITION_Y,
-            ):
-                return True
-        return False
-
-
-    def calculate_distance(self):
-        a = abs(self.pos[0] - self.pos_begin[0])
-        a = (a*3840) /self.abs_max[0]
-        b = abs(self.pos[1] - self.pos_begin[1])
-        b = (b*2160) /self.abs_max[1]
-        return int(math.sqrt(a**2 + b**2))
-
-    def calculate_touch(self):
-        if self.is_pressed(self.cur_event):
-            self.num_of_touch += 1
-        elif self.is_released(self.cur_event):
-            self.num_of_touch -= 1
+            self.do_event("tap")
 
     def do_event(self, name=''):
+        # Kept for compatibility with older callers; frames are now replayed
+        # directly by the gesture state machine output.
         if not EVENT_FILTER:
             return
         t = 0
@@ -310,147 +498,109 @@ class Device:
                     time.sleep(_time - t)
                 t = _time
             for _ev in _evs:
-                self.ui.write_event(_ev)
-            self.ui.syn()
+                if self.ui is not None:
+                    self.ui.write_event(_ev)
+            if self.ui is not None:
+                self.ui.syn()
         self.saved_events = []
 
-    def event_action(self, ev):
-        if ev and ev.type != e.EV_SYN:
-            print_event(ev)
-            self.cur_event.append(ev)
-            return False
+    def _listen_direct(self):
+        for ev in self.dev.read_loop():
+            if EVENT_FILTER and self.ui is not None:
+                self.ui.write_event(ev)
 
-        self.get_event_pos()
-
-        distance = self.calculate_distance()
-        self.calculate_touch()
-
-        if len(self.cur_event) == 0:
-            return False
-        if self.is_multi_touch(self.cur_event) or self.num_of_touch > 1:
-            self.saved_events.append((self.cur_event, time.time()))
-            self.do_event('multi-touch')
-            self.cur_event = []
-            self.event_id += 1
-            return False
-        if self.is_pressed(self.cur_event):
-            if is_ignored_window(self):
-                self.saved_events.append((self.cur_event, time.time()))
-                self.do_event('press')
-                self.cur_event = []
-                self.event_id += 1
-                return False
-            debug_log("press", self.pos, self.pos_begin, self.num_of_touch)
-            self.pos_begin[0] = self.pos[0]
-            self.pos_begin[1] = self.pos[1]
-            self.ev_time = time.time()
-            self.saved_events.append((self.cur_event, time.time()))
-            self.event_id += 1
-            GLib.timeout_add(TIMEOUT, self.right_click_handler, self.event_id)
-        elif self.is_released(self.cur_event):
-            debug_log("release", self.pos, self.pos_begin, distance, self.num_of_touch)
-            if self.lock:
-                self.saved_events = []
-                self.cur_event = []
-                self.lock = False
-                self.release_click_handler()
-                if time.time() - self.ev_time > 10:
-                    debug_log("reset")
-                    self.reset_handler()
-                return False
-            if distance < THRESHOLD:
-                self.saved_events.append((self.cur_event, time.time()))
-                self.tap_handler()
-            self.pos_begin = [-1, -1]
-            self.event_id += 1
-        elif self.is_move(self.cur_event):
-            debug_log("move", self.pos, self.pos_begin, distance, self.num_of_touch)
-            if distance > THRESHOLD:
-                self.event_id += 1
-                self.do_event('move')
-            else:
-                self.saved_events.append((self.cur_event, time.time()))
-        else:
-            debug_log("other", self.pos, self.pos_begin)
-
-
-        if len(self.saved_events) > 0:
-            self.cur_event = []
-            return False
-
-        self.saved_events.append((self.cur_event, time.time()))
-        self.do_event('other')
-        self.cur_event = []
-        debug_log("====================")
-
+    def _listen_gestures(self):
+        for ev in self.dev.read_loop():
+            if ev.type == e.EV_MSC:
+                if EVENT_FILTER and self.ui is not None:
+                    self.ui.write_event(ev)
+                continue
+            with self._state_lock:
+                if self._closed:
+                    break
+                output = self.machine.feed_event(ev, timestamp=time.time())
+                self._apply_output_locked(output)
 
     @asynchronous
     def listen(self):
-        self.reset_handler()
-
         try:
+            self.reset_handler()
             if EVENT_HOLD == "ignore" and EVENT_RELEASE == "ignore" and EVENT_TAP == "ignore":
-                for ev in self.dev.read_loop():
-                    if EVENT_FILTER:
-                        self.ui.write_event(ev)
+                self._listen_direct()
             else:
-                ev_old = None
-                for ev in self.dev.read_loop():
-                    if ev_old == e.EV_SYN and ev.type == e.EV_SYN:
-                        continue
-                    ev_old = ev.type
-                    if ev.type == e.EV_ABS and ev.code == e.ABS_MT_TRACKING_ID:
-                        self.event_action(None)
-                    if ev.type in [e.EV_MSC]:
-                        if EVENT_FILTER:
-                            self.ui.write_event(ev)
-                    elif self.event_action(ev):
-                        pass
+                self._listen_gestures()
         except Exception:
             debug_log(f"Device event read failed {traceback.format_exc()}")
-            self.ui.close()
-            del self.ui
-            if self.exit_handler:
-                GLib.idle_add(self.exit_handler, self)
+        finally:
+            self._cleanup_and_notify()
 
 
-devices = []
+def _invoke_exit_handler(handler, dev):
+    try:
+        handler(dev)
+    except Exception as err:
+        debug_log(f"Exit handler failed: {err}")
+    return False
+
 
 def exit_handler(dev):
-    if dev.fd_path in devices:
-        devices.remove(dev.fd_path)
-    debug_log(f"Device removed {dev.fd_path}")
-    del dev
+    dev.cleanup()
+
 
 def check_device(name):
     if not name.startswith("event"):
         return
     fd = "/dev/input/" + name
-    if fd in devices:
-        return
-    debug_log("Available:", name)
-    devices.append(fd)
-    dev = InputDevice(fd)
-    cap = dev.capabilities()
-    if "Amogus" in dev.name:
-        return
-    touch_key = e.EV_KEY in cap and e.BTN_TOUCH in cap[e.EV_KEY]
-    touch_abs = (
-        e.EV_ABS in cap
-        and (e.ABS_X in cap[e.EV_ABS] or e.ABS_MT_POSITION_X in cap[e.EV_ABS])
-    )
-    if touch_key or touch_abs:
-        if (
-            e.BTN_TOOL_FINGER in cap[e.EV_KEY]
-            or e.BTN_TOOL_DOUBLETAP in cap[e.EV_KEY]
-            or e.BTN_TOOL_TRIPLETAP in cap[e.EV_KEY]
-        ):
+    with discovery_lock:
+        if is_device_active(fd):
             return
-        debug_log("Track:", name, dev.name)
-        d = Device(dev)
-        d.fd_path = fd
-        d.exit_handler = exit_handler
-        d.listen()
+        debug_log("Available:", name)
+        try:
+            dev = InputDevice(fd)
+        except Exception as err:
+            debug_log(f"Failed to open {fd}: {err}")
+            return
+        try:
+            cap = dev.capabilities(absinfo=False)
+            dev_name = dev.name
+        except Exception as err:
+            debug_log(f"Failed to read capabilities for {fd}: {err}")
+            try:
+                dev.close()
+            except Exception:
+                pass
+            return
+        if not is_supported_touchscreen(cap, dev_name):
+            try:
+                dev.close()
+            except Exception:
+                pass
+            return
+        debug_log("Track:", name, dev_name)
+        try:
+            d = Device(dev, fd_path=fd)
+            d.exit_handler = exit_handler
+        except Exception as err:
+            debug_log(f"Failed to create device for {fd}: {err}")
+            try:
+                dev.close()
+            except Exception:
+                pass
+            return
+        if not add_device_path(fd):
+            # Another thread already owns this path (e.g. eventN reuse race).
+            # Only close the device we just opened; never call cleanup() here,
+            # because that would remove the already-active path from devices.
+            try:
+                dev.close()
+            except Exception as err:
+                debug_log(f"Failed to close duplicate device {fd}: {err}")
+            return
+        try:
+            d.listen()
+        except Exception as err:
+            debug_log(f"Failed to start device thread for {fd}: {err}")
+            d._cleanup_and_notify()
 
 def nls_action(event):
     if "ACTION" in event:
@@ -474,7 +624,14 @@ def scan_devices():
     th = threading.Thread(target=nls.run)
     th.start()
 
-GLib.idle_add(scan_devices)
-# glib loopu kapanmayı engeller ve timeout_add çalışmasını sağlar.
-main = GLib.MainLoop()
-main.run()
+
+def main():
+    threading.Thread(target=_socket_server).start()
+    GLib.idle_add(scan_devices)
+    # glib loopu kapanmayı engeller ve timeout_add çalışmasını sağlar.
+    main_loop = GLib.MainLoop()
+    main_loop.run()
+
+
+if __name__ == "__main__":
+    main()
