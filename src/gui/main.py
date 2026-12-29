@@ -228,7 +228,7 @@ class SettingsWindow(_WindowBase):
             dialog.destroy()
             return
 
-        self.status_label.set_text(_("Saved. Service restarting..."))
+        self.status_label.set_text(_("Saved."))
 
     def _on_reset(self, _btn):
         self.status_label.set_text("")

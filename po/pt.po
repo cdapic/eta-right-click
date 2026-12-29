@@ -62,8 +62,8 @@ msgstr "Guardar"
 msgid "Close"
 msgstr "Fechar"
 
-msgid "Saved. Service restarting..."
-msgstr "Guardado. A reiniciar o serviço..."
+msgid "Saved."
+msgstr "Guardado."
 
 #: src/gui/main.py:106
 msgid "Reset"

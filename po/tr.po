@@ -60,8 +60,8 @@ msgstr "Kaydet"
 msgid "Close"
 msgstr "Kapat"
 
-msgid "Saved. Service restarting..."
-msgstr "Kaydedildi. Hizmet yeniden başlatılıyor..."
+msgid "Saved."
+msgstr "Kaydedildi."
 
 #: src/gui/main.py:106
 msgid "Reset"
