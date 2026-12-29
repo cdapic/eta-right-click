@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
+import fcntl
 import json
 import math
 import os
 import random
+import signal
 import socket
 import struct
 import subprocess
@@ -11,7 +13,7 @@ import threading
 import time
 import traceback
 
-from gi.repository import GLib
+from gi.repository import Gio, GLib
 from evdev import UInput, InputDevice, ecodes as e
 
 from config import load_config
@@ -50,7 +52,13 @@ except OSError as err:
 
 lock = threading.Lock()
 
-service_enabled = True
+SERVICE_SOCKET_PATH = "/run/etap/eta-right-click/service.sock"
+SERVICE_LOCK_PATH = "/run/etap/eta-right-click/service.lock"
+MAX_CLIENT_MESSAGE = 64
+CLIENT_MESSAGE_TIMEOUT = 5
+
+_service_instance_lock_fd = None
+_service_socket_identity = None
 
 agent_connections = []
 agent_connection_lock = threading.Lock()
@@ -150,37 +158,208 @@ def is_ignored_window(dev, x=None, y=None, max_x=None, max_y=None):
     classes = [str(item).strip().lower() for item in wm_class if item]
     return any(item in IGNORE_CLASSES for item in classes)
 
-def _socket_server():
-    socket_path = "/run/etap/eta-right-click/service.sock"
+def _peer_uid(connection):
+    try:
+        credentials = connection.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, 12
+        )
+        _pid, uid, _gid = struct.unpack("3i", credentials)
+        return uid
+    except (OSError, AttributeError, struct.error):
+        return None
+
+
+def _active_local_session_uids():
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        reply = bus.call_sync(
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "ListSessions",
+            None,
+            GLib.VariantType.new("(a(susso))"),
+            Gio.DBusCallFlags.NONE,
+            1000,
+            None,
+        )
+        sessions = reply.unpack()[0]
+        uids = set()
+        for session in sessions:
+            _session_id, uid, _user, seat, _path = session[:5]
+            if seat:
+                uids.add(int(uid))
+        return uids
+    except Exception:
+        return set()
+
+
+def _close_connection(connection):
+    try:
+        connection.close()
+    except OSError:
+        pass
+
+
+def _handle_agent_connection(connection, allowed_uids=None, uid_getter=None):
+    uid = (uid_getter or _peer_uid)(connection)
+    if uid is None:
+        _close_connection(connection)
+        return False
+    if uid != 0:
+        if allowed_uids is None:
+            allowed_uids = _active_local_session_uids()
+        if uid not in allowed_uids:
+            _close_connection(connection)
+            return False
+
+    try:
+        connection.settimeout(CLIENT_MESSAGE_TIMEOUT)
+        data = b""
+        while b"\n" not in data:
+            if len(data) >= MAX_CLIENT_MESSAGE:
+                _close_connection(connection)
+                return False
+            chunk = connection.recv(MAX_CLIENT_MESSAGE - len(data))
+            if not chunk:
+                _close_connection(connection)
+                return False
+            data += chunk
+    except (OSError, ValueError):
+        _close_connection(connection)
+        return False
+
+    if data != b"agent\n":
+        _close_connection(connection)
+        return False
+
+    connection.settimeout(None)
+    _set_agent_connection(connection)
+    return True
+
+
+def _ensure_socket_dir(socket_path):
     socket_dir = os.path.dirname(socket_path)
-    for path in (os.path.dirname(socket_dir), socket_dir):
-        os.makedirs(path, exist_ok=True)
+    if not socket_dir:
+        return
+    parent = os.path.dirname(socket_dir)
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent, exist_ok=True)
         try:
-            os.chmod(path, 0o755)
+            os.chmod(parent, 0o755)
         except OSError:
             pass
+    os.makedirs(socket_dir, exist_ok=True)
+    try:
+        os.chmod(socket_dir, 0o755)
+    except OSError:
+        pass
+
+
+def _acquire_instance_lock(lock_path):
+    parent = os.path.dirname(lock_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError as err:
+        debug_log(f"Failed to open instance lock {lock_path}: {err}")
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.fchmod(fd, 0o644)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _bind_service_socket(socket_path=None):
+    global _service_socket_identity
+    if socket_path is None:
+        socket_path = SERVICE_SOCKET_PATH
+    _ensure_socket_dir(socket_path)
     if os.path.exists(socket_path):
         os.unlink(socket_path)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(socket_path)
-    os.chmod(socket_path, 0o1777)
-    server.listen(5)
+    try:
+        server.bind(socket_path)
+        stat_result = os.stat(socket_path)
+        _service_socket_identity = (stat_result.st_dev, stat_result.st_ino)
+        os.chmod(socket_path, 0o666)
+        server.listen(5)
+    except OSError:
+        _close_connection(server)
+        _cleanup_service_socket(socket_path)
+        raise
+    return server
 
-    def _handler(connection, client_address):
-        global service_enabled
-        connection.settimeout(5)
-        data = b""
-        while b'\n' not in data:
-            data += connection.recv(4096)
-        if data == b"agent\n":
-            connection.settimeout(None)
-            _set_agent_connection(connection)
-            return
-        connection.close()
 
-    while True:
-        connection, client_address = server.accept()
-        threading.Thread(target=_handler, args=(connection, client_address,)).start()
+def _cleanup_service_socket(socket_path=None):
+    global _service_socket_identity
+    if socket_path is None:
+        socket_path = SERVICE_SOCKET_PATH
+    identity = _service_socket_identity
+    if identity is None:
+        return False
+    _service_socket_identity = None
+    try:
+        stat_result = os.stat(socket_path)
+    except OSError:
+        return False
+    if (stat_result.st_dev, stat_result.st_ino) != identity:
+        return False
+    try:
+        os.unlink(socket_path)
+        return True
+    except OSError:
+        return False
+
+
+def _start_service_socket():
+    global _service_instance_lock_fd
+    _ensure_socket_dir(SERVICE_SOCKET_PATH)
+    lock_fd = _acquire_instance_lock(SERVICE_LOCK_PATH)
+    if lock_fd is None:
+        return None
+    _service_instance_lock_fd = lock_fd
+    try:
+        return _bind_service_socket(SERVICE_SOCKET_PATH)
+    except OSError:
+        if _service_instance_lock_fd == lock_fd:
+            _service_instance_lock_fd = None
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _service_accept_loop(server):
+    try:
+        while True:
+            connection, _client_address = server.accept()
+            threading.Thread(
+                target=_handle_agent_connection,
+                args=(connection,),
+                daemon=True,
+            ).start()
+    finally:
+        _close_connection(server)
+        _cleanup_service_socket()
+
+
+def _socket_server():
+    try:
+        server = _start_service_socket()
+    except OSError as err:
+        print(f"eta-right-click: failed to start service socket: {err}", flush=True)
+        return False
+    if server is None:
+        print("eta-right-click: service already running", flush=True)
+        return False
+    _service_accept_loop(server)
+    return True
 
 
 def build_coordinate_mapper(dev, env=None):
@@ -617,11 +796,32 @@ def scan_devices():
 
 
 def main():
-    threading.Thread(target=_socket_server).start()
+    try:
+        server = _start_service_socket()
+    except OSError as err:
+        print(f"eta-right-click: failed to start service socket: {err}", flush=True)
+        return 1
+    if server is None:
+        print("eta-right-click: service already running", flush=True)
+        return 0
+    threading.Thread(
+        target=_service_accept_loop, args=(server,), daemon=True
+    ).start()
     GLib.idle_add(scan_devices)
     # glib loopu kapanmayı engeller ve timeout_add çalışmasını sağlar.
     main_loop = GLib.MainLoop()
-    main_loop.run()
+
+    def _quit(*_args):
+        main_loop.quit()
+        return False
+
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _quit)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, _quit)
+    try:
+        main_loop.run()
+    finally:
+        _cleanup_service_socket()
+    return 0
 
 
 if __name__ == "__main__":

@@ -70,12 +70,3 @@ def send_ev(etype, ecode, evalue):
         except Exception as exc:
             print(f"eta-click socket error: {exc}")
             _close_sock_locked()
-
-def set_service_status(status=False):
-    service = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    service.connect("/run/etap/eta-right-click/service.sock")
-    if status:
-        service.sendall(b'enable')
-    else:
-        service.sendall(b'disable')
-    service.close()
