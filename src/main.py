@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import configparser
 import json
 import math
 import os
@@ -15,6 +14,7 @@ import traceback
 from gi.repository import GLib
 from evdev import UInput, InputDevice, ecodes as e
 
+from config import load_config
 from device_select import is_supported_touchscreen
 from gesture import CoordinateMapper, GestureConfig, GestureStateMachine
 from netlink import NetlinkSocket
@@ -29,32 +29,23 @@ else:
     from evdev.evtest import print_event
     debug_log = print
 
-TIMEOUT = 500
-THRESHOLD = 20
+_config = load_config()
+TIMEOUT = _config["timeout"]
+THRESHOLD = _config["threshold"]
+DELAY_MODE = _config["delay_mode"]
+EVENT_FILTER = _config["event_filter"]
+EVENT_HOLD = _config["hold"]
+EVENT_RELEASE = _config["release"]
+EVENT_TAP = _config["tap"]
 
-EVENT_HOLD = "right-click"
-EVENT_RELEASE = "ignore"
-EVENT_TAP = "ignore"
-DELAY_MODE = False
-EVENT_FILTER = True
 IGNORE_CLASSES = []
-
 try:
-    config = configparser.ConfigParser()
-    config.read("/etc/pardus/eta-right-click.conf")
-    TIMEOUT = float(config["main"]["timeout"])
-    DELAY_MODE = str(config["main"]["delaymode"]).lower() == "true"
-    EVENT_FILTER = str(config["main"]["eventfilter"]).lower() == "true"
-    THRESHOLD = float(config["main"]["threshold"])
-    EVENT_HOLD = str(config["event"]["hold"])
-    EVENT_RELEASE = str(config["event"]["release"])
-    EVENT_TAP = str(config["event"]["tap"])
-except Exception as err:
+    with open(
+        os.path.join(os.path.dirname(__file__), "ignore-classes.list"), "r"
+    ) as f:
+        IGNORE_CLASSES = [line.strip() for line in f.read().splitlines() if line.strip()]
+except OSError as err:
     debug_log(err)
-
-IGNORE_CLASSES = []
-with open(os.path.join(os.path.dirname(__file__), "ignore-classes.list"), "r") as f:
-    IGNORE_CLASSES += f.read().strip().split("\n")
 
 
 lock = threading.Lock()

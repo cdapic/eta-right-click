@@ -1,10 +1,17 @@
 [Unit]
 Description=Eta Right Click
-StartLimitIntervalSec=0
+Wants=eta-click.service
+After=eta-click.service
 
 [Service]
+User=root
+Environment=PYTHONDONTWRITEBYTECODE=1
 Restart=on-failure
-RestartSec=1
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
 ExecStart=/usr/bin/python3 /usr/share/eta/eta-right-click/main.py
 
 [Install]

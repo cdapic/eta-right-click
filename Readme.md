@@ -24,7 +24,7 @@ The script can be configured by editing the `/etc/pardus/eta-right-click.conf` f
 
 ```ini
 [main]
-timeout=500
+timeout=700
 threshold=20
 
 [event]

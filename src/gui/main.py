@@ -4,14 +4,24 @@ import os
 import sys
 import configparser
 import subprocess
+import tempfile
 from locale import gettext as _
 
-import gi
+_SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+import config
 
-gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk
+try:
+    import gi
 
-CONFIG_PATH = "/etc/pardus/eta-right-click.conf"
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import Gtk
+except (ImportError, ValueError):
+    gi = None
+    Gtk = None
+
+CONFIG_PATH = config.CONFIG_PATH
 
 # Translation Constants:
 APPNAME = "eta-right-click"
@@ -21,7 +31,63 @@ TRANSLATIONS_PATH = "/usr/share/locale"
 locale.bindtextdomain(APPNAME, TRANSLATIONS_PATH)
 locale.textdomain(APPNAME)
 
-class SettingsWindow(Gtk.Window):
+
+def apply_settings(parser, settings):
+    """Apply settings to parser while preserving unrelated sections/keys."""
+    if not parser.has_section("main"):
+        parser.add_section("main")
+    if not parser.has_section("event"):
+        parser.add_section("event")
+
+    parser.set("main", "timeout", str(int(settings["timeout"])))
+    parser.set("main", "threshold", str(int(settings["threshold"])))
+    parser.set("main", "delaymode", str(bool(settings["delay"])))
+    parser.set("main", "eventfilter", str(bool(settings["filter"])))
+    parser.set("event", "hold", settings["hold"])
+    parser.set("event", "release", settings["release"])
+    tap = settings.get("tap")
+    if tap is None:
+        tap = parser.get("event", "tap", fallback=None) or "ignore"
+    parser.set("event", "tap", tap)
+    return parser
+
+
+def save_config_values(path, settings):
+    """Atomically update known keys in path, preserving unknown content."""
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        with open(path, "r", encoding="utf-8") as config_file:
+            parser.read_file(config_file)
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeError, configparser.Error):
+        parser = configparser.ConfigParser(interpolation=None)
+
+    apply_settings(parser, settings)
+
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".eta-right-click.", suffix=".tmp", dir=directory
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            parser.write(tmp_file)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+_WindowBase = Gtk.Window if Gtk is not None else object
+
+
+class SettingsWindow(_WindowBase):
 
     def __init__(self):
         super().__init__(title=_("ETA Right Click Settings"))
@@ -33,6 +99,7 @@ class SettingsWindow(Gtk.Window):
         self.threshold = 20
         self.hold = "right-click"
         self.release = "ignore"
+        self.tap = "ignore"
         self.delay = False
         self.filter = True
         self._load_config()
@@ -108,17 +175,14 @@ class SettingsWindow(Gtk.Window):
         btn_box.pack_end(reset_btn, False, False, 0)
 
     def _load_config(self):
-        config = configparser.ConfigParser()
-        try:
-            config.read(CONFIG_PATH)
-            self.timeout = int(config["main"]["timeout"])
-            self.threshold = int(config["main"]["threshold"])
-            self.hold = config.get("event", "hold", fallback="right-click")
-            self.release = config.get("event", "release", fallback="ignore")
-            self.delay = str(config["main"]["delaymode"]).lower() == "true"
-            self.filter = str(config["main"]["eventfilter"]).lower() == "true"
-        except Exception:
-            pass
+        loaded = config.load_config(CONFIG_PATH)
+        self.timeout = int(loaded["timeout"])
+        self.threshold = int(loaded["threshold"])
+        self.hold = loaded["hold"]
+        self.release = loaded["release"]
+        self.tap = loaded["tap"]
+        self.delay = loaded["delay_mode"]
+        self.filter = loaded["event_filter"]
 
     def _on_save(self, _btn):
         timeout = int(self.timeout_spin.get_value())
@@ -134,20 +198,16 @@ class SettingsWindow(Gtk.Window):
         delay = self.delay_btn.get_active()
         filter = self.filter_btn.get_active()
 
-        config = configparser.ConfigParser()
-        config["main"] = {}
-        config["main"]["timeout"] = str(timeout)
-        config["main"]["threshold"] = str(threshold)
-        config["main"]["delaymode"] = str(delay)
-        config["main"]["eventfilter"] = str(filter)
-        config["event"] = {}
-        config["event"]["hold"] = hold
-        config["event"]["release"] = release
-        config["event"]["tap"] = "ignore"
-
         try:
-            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-                config.write(f)
+            save_config_values(CONFIG_PATH, {
+                "timeout": timeout,
+                "threshold": threshold,
+                "delay": delay,
+                "filter": filter,
+                "hold": hold,
+                "release": release,
+                "tap": self.tap,
+            })
             self._restart_service()
         except Exception as e:
             dialog = Gtk.MessageDialog(
@@ -169,7 +229,7 @@ class SettingsWindow(Gtk.Window):
         self.threshold_spin.set_value(20)
         self.radio_hold.set_active(True)
         self.delay_btn.set_active(False)
-        self.filter_btn.set_active(False)
+        self.filter_btn.set_active(True)
 
     def _restart_service(self):
         subprocess.run(["systemctl", "restart", "eta-right-click.service"], check=False)

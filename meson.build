@@ -1,6 +1,7 @@
 project('eta-right-click', 'c',
   version: '1.0.0',
   meson_version: '>= 0.50.0',
+  default_options: ['prefix=/usr'],
 )
 
 subdir('po')
@@ -13,22 +14,33 @@ executable(
     install_dir: get_option('bindir')
 )
 
-install_subdir(
-    'src',
-    install_dir: get_option('prefix') / 'share/eta/eta-right-click',
-    strip_directory: true
+app_dir = get_option('prefix') / 'share/eta/eta-right-click'
+
+install_data(
+    'src/main.py',
+    'src/util.py',
+    'src/netlink.py',
+    'src/device_select.py',
+    'src/gesture.py',
+    'src/config.py',
+    'src/ignore-classes.list',
+    install_dir: app_dir
 )
 
-install_subdir(
-    'agent',
-    install_dir: get_option('prefix') / 'share/eta/eta-right-click',
+install_data(
+    'src/gui/main.py',
+    install_dir: app_dir / 'gui',
+    install_mode: 'rwxr-xr-x'
 )
 
+install_data(
+    'agent/x11.py',
+    install_dir: app_dir / 'agent'
+)
 
 install_data(
     'data/default.conf',
-    install_dir: '/etc/pardus',
-    rename: 'eta-right-click.conf'
+    install_dir: app_dir
 )
 
 install_data(
@@ -54,12 +66,25 @@ install_data(
 
 install_data(
     'data/eta-right-click.systemd',
-    install_dir: '/lib/systemd/system',
+    install_dir: get_option('prefix') / 'lib/systemd/system',
     rename: 'eta-right-click.service'
 )
 
 install_data(
     'data/eta-click.systemd',
-    install_dir: '/lib/systemd/system',
+    install_dir: get_option('prefix') / 'lib/systemd/system',
     rename: 'eta-click.service'
+)
+
+install_data(
+    'data/eta-right-click.tmpfiles',
+    install_dir: get_option('prefix') / 'lib/tmpfiles.d',
+    rename: 'eta-right-click.conf'
+)
+
+meson.add_install_script(
+    'sh',
+    meson.current_source_dir() / 'data/install-config.sh',
+    app_dir / 'default.conf',
+    '/etc/pardus/eta-right-click.conf'
 )

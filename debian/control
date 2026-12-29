@@ -11,6 +11,7 @@ Architecture: any
 Depends: ${misc:Depends},
          libc6,
          python3-evdev,
+         python3-gobject,
          python3-xlib
 Description: Long press right click event emulator.
  Emulate right click when long press.
