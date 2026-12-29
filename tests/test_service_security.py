@@ -4,6 +4,8 @@ import stat
 import struct
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -269,3 +271,39 @@ class ServiceSocketLifecycleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BackgroundThreadDaemonTests(unittest.TestCase):
+    """All long-running threads must be daemons so SIGTERM exit is immediate."""
+
+    def test_netlink_thread_is_daemon(self):
+        seen = []
+
+        class FakeNetlink:
+            def __init__(self):
+                self.action = None
+
+            def run(self):
+                seen.append(threading.current_thread().daemon)
+
+        with mock.patch.object(main, "NetlinkSocket", FakeNetlink), \
+                mock.patch.object(main.os, "listdir", return_value=[]):
+            main.scan_devices()
+            deadline = time.time() + 2
+            while not seen and time.time() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(seen, [True])
+
+    def test_exec_action_thread_is_daemon(self):
+        seen = []
+        device = main.Device.__new__(main.Device)
+
+        def fake_run(*_args, **_kwargs):
+            seen.append(threading.current_thread().daemon)
+
+        with mock.patch.object(main.subprocess, "run", side_effect=fake_run):
+            device.do_event_config("exec::true")
+            deadline = time.time() + 2
+            while not seen and time.time() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(seen, [True])

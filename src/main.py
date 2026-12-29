@@ -445,7 +445,9 @@ class Device:
         elif conf == "left-click":
             self.do_click(e.BTN_LEFT)
         elif conf.startswith("exec::"):
-            threading.Thread(target=subprocess.run, args=(["sh", "-c", conf[6:]],)).start()
+            threading.Thread(
+                target=subprocess.run, args=(["sh", "-c", conf[6:]],), daemon=True
+            ).start()
         return False
 
     def _ungrab_locked(self):
@@ -795,7 +797,7 @@ def scan_devices():
         check_device(f)
     nls = NetlinkSocket()
     nls.action = nls_action
-    th = threading.Thread(target=nls.run)
+    th = threading.Thread(target=nls.run, daemon=True)
     th.start()
 
 

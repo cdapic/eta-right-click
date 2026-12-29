@@ -232,7 +232,16 @@ class SettingsWindow(_WindowBase):
         self.filter_btn.set_active(True)
 
     def _restart_service(self):
-        subprocess.run(["systemctl", "restart", "eta-right-click.service"], check=False)
+        try:
+            subprocess.Popen(
+                ["systemctl", "restart", "eta-right-click.service"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
