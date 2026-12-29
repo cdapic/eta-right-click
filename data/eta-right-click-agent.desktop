@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=ETA Right Click Agent
+Exec=/usr/share/eta/eta-right-click/agent-launch.sh
+OnlyShowIn=GNOME
+NoDisplay=true
+X-GNOME-Autostart-Phase=Applications

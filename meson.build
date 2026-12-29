@@ -23,6 +23,7 @@ install_data(
     'src/device_select.py',
     'src/gesture.py',
     'src/config.py',
+    'src/layout.py',
     'src/ignore-classes.list',
     install_dir: app_dir
 )
@@ -35,7 +36,25 @@ install_data(
 
 install_data(
     'agent/x11.py',
+    'agent/gnome_wayland.py',
     install_dir: app_dir / 'agent'
+)
+
+install_data(
+    'data/agent-launch.sh',
+    install_dir: app_dir,
+    install_mode: 'rwxr-xr-x'
+)
+
+install_data(
+    'data/eta-right-click-agent.desktop',
+    install_dir: '/etc/xdg/autostart'
+)
+
+install_data(
+    'data/gnome-shell/eta-right-click@local/metadata.json',
+    'data/gnome-shell/eta-right-click@local/extension.js',
+    install_dir: get_option('prefix') / 'share/gnome-shell/extensions/eta-right-click@local'
 )
 
 install_data(

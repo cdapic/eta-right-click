@@ -495,6 +495,15 @@ class Device:
         self.machine = state_machine
 
     def _query_ignored_window(self, raw_x, raw_y):
+        mapped = self.mapper.map_point((raw_x, raw_y))
+        if mapped is not None:
+            return is_ignored_window(
+                self,
+                x=mapped[0],
+                y=mapped[1],
+                max_x=self.mapper.width,
+                max_y=self.mapper.height,
+            )
         xmin, xmax = self.mapper.x_range
         ymin, ymax = self.mapper.y_range
         if xmax > xmin:

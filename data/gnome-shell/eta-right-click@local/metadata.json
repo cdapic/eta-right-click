@@ -1,0 +1,8 @@
+{
+  "uuid": "eta-right-click@local",
+  "name": "ETA Right Click",
+  "description": "Window class lookup for eta-right-click touch gestures on Wayland.",
+  "shell-version": [
+    "51"
+  ]
+}
