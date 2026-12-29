@@ -14,6 +14,10 @@ import time
 import traceback
 
 from gi.repository import Gio, GLib
+try:
+    from gi.repository import GLibUnix
+except (ImportError, ValueError):
+    GLibUnix = None
 from evdev import UInput, InputDevice, ecodes as e
 
 from config import load_config
@@ -815,8 +819,11 @@ def main():
         main_loop.quit()
         return False
 
-    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _quit)
-    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, _quit)
+    signal_add = (
+        GLibUnix.signal_add if GLibUnix is not None else GLib.unix_signal_add
+    )
+    signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _quit)
+    signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, _quit)
     try:
         main_loop.run()
     finally:
