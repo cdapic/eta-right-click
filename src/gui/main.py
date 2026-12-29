@@ -10,6 +10,7 @@ from locale import gettext as _
 _SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
+sys.dont_write_bytecode = True
 import config
 
 try:

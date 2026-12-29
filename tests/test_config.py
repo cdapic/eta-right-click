@@ -125,6 +125,9 @@ class GuiSaveTests(unittest.TestCase):
         with open(self.path, "r", encoding="utf-8") as f:
             return f.read()
 
+    def test_gui_disables_bytecode_writing(self):
+        self.assertTrue(sys.dont_write_bytecode)
+
     def test_save_preserves_unknown_sections_keys_and_tap(self):
         self.write(
             "[main]\n"

@@ -20,6 +20,7 @@ except (ImportError, ValueError):
     GLibUnix = None
 from evdev import UInput, InputDevice, ecodes as e
 
+sys.dont_write_bytecode = True
 from config import load_config
 from device_select import is_supported_touchscreen
 from gesture import CoordinateMapper, GestureConfig, GestureStateMachine
