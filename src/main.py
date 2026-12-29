@@ -586,18 +586,12 @@ class Device:
                 except Exception as err:
                     debug_log(f"Failed to close UInput: {err}")
 
-            try:
-                props = list(self.dev.input_props())
-            except Exception:
-                props = []
-
             new_ui = UInput(
                 cap,
                 name=f"Amogus device ({self.dev.name})",
                 phys="",
                 vendor=0x31,
                 product=0x31,
-                input_props=props,
             )
             self.ui = new_ui
             if EVENT_FILTER:

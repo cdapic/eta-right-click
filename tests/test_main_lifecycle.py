@@ -467,7 +467,10 @@ class DeviceLifecycleTests(unittest.TestCase):
             existing.cleanup()
         self.assertFalse(main.is_device_active(path))
 
-    def test_reset_handler_passes_source_input_props(self):
+    def test_reset_handler_does_not_copy_input_props(self):
+        # Copying INPUT_PROP_DIRECT onto the virtual clone makes udev mark it
+        # ID_INPUT_TOUCHSCREEN; Mutter then maps it as a real touchscreen and
+        # breaks pointer emulation / portrait mapping on GNOME Wayland.
         path = "/dev/input/event98"
         fake = FakeInputDevice()
         device = main.Device(fake, fd_path=path)
@@ -476,15 +479,8 @@ class DeviceLifecycleTests(unittest.TestCase):
                 mock.patch.object(main, "GLib", self.glib):
             device.reset_handler()
             self.assertEqual(len(self.FakeUInput.instances), 1)
-            self.assertEqual(
-                self.FakeUInput.instances[-1].kwargs.get("input_props"), [1]
-            )
-
-            # Devices without input_props (older mocks / evdev) still work.
-            fake.input_props = mock.Mock(side_effect=AttributeError("missing"))
-            device.reset_handler()
-            self.assertEqual(
-                self.FakeUInput.instances[-1].kwargs.get("input_props"), []
+            self.assertNotIn(
+                "input_props", self.FakeUInput.instances[-1].kwargs
             )
             device.cleanup()
         self.assertTrue(fake.closed)
