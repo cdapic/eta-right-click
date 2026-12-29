@@ -91,6 +91,9 @@ class FakeInputDevice:
             return FakeAbsInfo(lo, hi)
         raise KeyError(code)
 
+    def input_props(self):
+        return [1]
+
     def grab(self):
         self.grab_calls += 1
         if self.grab_error is not None:
@@ -463,6 +466,28 @@ class DeviceLifecycleTests(unittest.TestCase):
 
             existing.cleanup()
         self.assertFalse(main.is_device_active(path))
+
+    def test_reset_handler_passes_source_input_props(self):
+        path = "/dev/input/event98"
+        fake = FakeInputDevice()
+        device = main.Device(fake, fd_path=path)
+        with mock.patch.object(main, "EVENT_FILTER", False), \
+                mock.patch.object(main, "UInput", self.FakeUInput), \
+                mock.patch.object(main, "GLib", self.glib):
+            device.reset_handler()
+            self.assertEqual(len(self.FakeUInput.instances), 1)
+            self.assertEqual(
+                self.FakeUInput.instances[-1].kwargs.get("input_props"), [1]
+            )
+
+            # Devices without input_props (older mocks / evdev) still work.
+            fake.input_props = mock.Mock(side_effect=AttributeError("missing"))
+            device.reset_handler()
+            self.assertEqual(
+                self.FakeUInput.instances[-1].kwargs.get("input_props"), []
+            )
+            device.cleanup()
+        self.assertTrue(fake.closed)
 
     def test_reset_handler_success_and_failure_state(self):
         path = "/dev/input/event94"

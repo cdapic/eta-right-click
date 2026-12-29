@@ -60,9 +60,6 @@ static int setup_uinput(int fd) {
     if (abs_max_x <= 0) abs_max_x = 3840;
     if (abs_max_y <= 0) abs_max_y = 2160;
 
-    // relative mouse
-    if (ioctl(fd, UI_SET_EVBIT, EV_REL) < 0) return -1;
-
     // mouse buttons
     if (ioctl(fd, UI_SET_EVBIT, EV_KEY) < 0) return -1;
     if (ioctl(fd, UI_SET_KEYBIT, BTN_LEFT) < 0) return -1;
@@ -73,11 +70,6 @@ static int setup_uinput(int fd) {
     if (ioctl(fd, UI_SET_EVBIT, EV_ABS) < 0) return -1;
     if (ioctl(fd, UI_SET_ABSBIT, ABS_X) < 0) return -1;
     if (ioctl(fd, UI_SET_ABSBIT, ABS_Y) < 0) return -1;
-
-    // Keyboard
-    for (int i = 1; i <= 245; i++) {
-        if (ioctl(fd, UI_SET_KEYBIT, i) < 0) return -1;
-    }
 
     memset(&udev, 0, sizeof(udev));
     snprintf(udev.name, sizeof(udev.name), "Amogus Virtual Device");

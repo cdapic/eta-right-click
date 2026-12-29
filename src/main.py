@@ -26,6 +26,7 @@ from device_select import is_supported_touchscreen
 from gesture import CoordinateMapper, GestureConfig, GestureStateMachine
 from netlink import NetlinkSocket
 from util import asynchronous, send_ev
+import layout
 
 if "--debug" not in sys.argv:
     def debug_log(*_args, **_kwargs):
@@ -68,6 +69,10 @@ _service_socket_identity = None
 agent_connections = []
 agent_connection_lock = threading.Lock()
 agent_query_lock = threading.Lock()
+
+_display_monitors = None
+_display_lock = threading.Lock()
+_display_connector = os.environ.get("ETA_OUTPUT") or None
 
 devices = set()
 devices_lock = threading.Lock()
@@ -114,20 +119,14 @@ def _clear_agent_connection(connection):
     except OSError:
         pass
 
-def query_agent(x, y, max_x, max_y, timeout=0.25):
+def _agent_request(payload, timeout=0.25, accept=None):
     with agent_query_lock:
         with agent_connection_lock:
             connections = list(agent_connections)
         for connection in connections:
             try:
                 connection.settimeout(timeout)
-                request = json.dumps({
-                    "name": "window",
-                    "x": x,
-                    "y": y,
-                    "w": max_x,
-                    "h": max_y,
-                }) + "\n"
+                request = json.dumps(payload) + "\n"
                 connection.sendall(request.encode())
                 data = b""
                 while not data.endswith(b"\n"):
@@ -137,13 +136,80 @@ def query_agent(x, y, max_x, max_y, timeout=0.25):
                     data += chunk
                     if len(data) > 4096:
                         raise ConnectionError("agent response too large")
-                window = json.loads(data.decode("utf-8", errors="ignore").strip())
+                reply = json.loads(data.decode("utf-8", errors="ignore").strip())
             except (OSError, ValueError):
                 _clear_agent_connection(connection)
                 continue
-            if window:
-                return window
+            if accept is None:
+                if reply:
+                    return reply
+                continue
+            try:
+                result = accept(reply)
+            except Exception:
+                result = None
+            if result is not None:
+                return result
         return None
+
+
+def query_agent(x, y, max_x, max_y, timeout=0.25):
+    return _agent_request({
+        "name": "window",
+        "x": x,
+        "y": y,
+        "w": max_x,
+        "h": max_y,
+    }, timeout=timeout)
+
+
+def _parse_display_reply(data):
+    if not isinstance(data, dict):
+        return None
+    if data.get("name") != "display":
+        return None
+    return layout.validate_monitor_list(data)
+
+
+def query_display_layout(timeout=0.5):
+    return _agent_request(
+        {"name": "display"},
+        timeout=timeout,
+        accept=_parse_display_reply,
+    )
+
+
+def refresh_display_layout():
+    global _display_monitors
+    monitors = query_display_layout()
+    if monitors is None:
+        return False
+    with _display_lock:
+        _display_monitors = monitors
+    return True
+
+
+def get_display_layout():
+    with _display_lock:
+        if _display_monitors is None:
+            return None
+        return [
+            dict(monitor, connectors=list(monitor.get("connectors", [])))
+            for monitor in _display_monitors
+            if isinstance(monitor, dict)
+        ]
+
+
+def _display_layout_loop():
+    while True:
+        time.sleep(2.0)
+        try:
+            with agent_connection_lock:
+                has_agents = bool(agent_connections)
+            if has_agents:
+                refresh_display_layout()
+        except Exception:
+            continue
 
 def is_ignored_window(dev, x=None, y=None, max_x=None, max_y=None):
     if x is None or y is None:
@@ -367,7 +433,7 @@ def _socket_server():
     return True
 
 
-def build_coordinate_mapper(dev, env=None):
+def build_coordinate_mapper(dev, env=None, layout_provider=None):
     absinfo = {}
     for code in (e.ABS_X, e.ABS_Y, e.ABS_MT_POSITION_X, e.ABS_MT_POSITION_Y):
         try:
@@ -376,7 +442,17 @@ def build_coordinate_mapper(dev, env=None):
             continue
         if info is not None:
             absinfo[code] = info
-    return CoordinateMapper.from_absinfo(absinfo, env=env)
+    if env is None:
+        env = os.environ
+        output_connector = _display_connector
+    else:
+        output_connector = env.get("ETA_OUTPUT") or None
+    return CoordinateMapper.from_absinfo(
+        absinfo,
+        env=env,
+        layout_provider=layout_provider,
+        output_connector=output_connector,
+    )
 
 
 class Device:
@@ -404,7 +480,9 @@ class Device:
         self._press_time = None
 
         if mapper is None:
-            mapper = build_coordinate_mapper(dev)
+            mapper = build_coordinate_mapper(
+                dev, layout_provider=get_display_layout
+            )
         self.mapper = mapper
         self.abs_max = [self.mapper.x_range[1], self.mapper.y_range[1]]
 
@@ -499,12 +577,18 @@ class Device:
                 except Exception as err:
                     debug_log(f"Failed to close UInput: {err}")
 
+            try:
+                props = list(self.dev.input_props())
+            except Exception:
+                props = []
+
             new_ui = UInput(
                 cap,
                 name=f"Amogus device ({self.dev.name})",
                 phys="",
                 vendor=0x31,
                 product=0x31,
+                input_props=props,
             )
             self.ui = new_ui
             if EVENT_FILTER:
@@ -814,6 +898,7 @@ def main():
     threading.Thread(
         target=_service_accept_loop, args=(server,), daemon=True
     ).start()
+    threading.Thread(target=_display_layout_loop, daemon=True).start()
     GLib.idle_add(scan_devices)
     # glib loopu kapanmayı engeller ve timeout_add çalışmasını sağlar.
     main_loop = GLib.MainLoop()

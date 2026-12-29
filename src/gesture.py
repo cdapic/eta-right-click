@@ -15,6 +15,8 @@ from typing import Callable, Mapping, Optional
 
 from evdev import ecodes as e
 
+import layout
+
 DEFAULT_OUTPUT_WIDTH = 3840
 DEFAULT_OUTPUT_HEIGHT = 2160
 
@@ -90,7 +92,16 @@ def _range_from_absinfo(info):
 class CoordinateMapper:
     """Per-axis normalization from raw device coordinates to virtual output."""
 
-    def __init__(self, x_range=None, y_range=None, width=None, height=None, env=None):
+    def __init__(
+        self,
+        x_range=None,
+        y_range=None,
+        width=None,
+        height=None,
+        env=None,
+        layout_provider=None,
+        output_connector=None,
+    ):
         if width is None or height is None:
             res_x, res_y = resolve_output_resolution(env)
             if width is None:
@@ -113,9 +124,17 @@ class CoordinateMapper:
         self.height = height
         self.x_range = tuple(x_range) if x_range is not None else (0, width)
         self.y_range = tuple(y_range) if y_range is not None else (0, height)
+        self.layout_provider = layout_provider
+        self.output_connector = output_connector
 
     @classmethod
-    def from_absinfo(cls, absinfo, env=None):
+    def from_absinfo(
+        cls,
+        absinfo,
+        env=None,
+        layout_provider=None,
+        output_connector=None,
+    ):
         """Build a mapper from an ``{ABS_code: AbsInfo}`` mapping.
 
         ABS_X/ABS_Y ranges are preferred; if absent the corresponding
@@ -139,7 +158,14 @@ class CoordinateMapper:
         width, height = resolve_output_resolution(env)
         x_range = pick((e.ABS_X, e.ABS_MT_POSITION_X), (0, width))
         y_range = pick((e.ABS_Y, e.ABS_MT_POSITION_Y), (0, height))
-        return cls(x_range, y_range, width, height)
+        return cls(
+            x_range,
+            y_range,
+            width,
+            height,
+            layout_provider=layout_provider,
+            output_connector=output_connector,
+        )
 
     def map_x(self, value):
         return map_axis(value, self.x_range[0], self.x_range[1], self.width)
@@ -147,10 +173,63 @@ class CoordinateMapper:
     def map_y(self, value):
         return map_axis(value, self.y_range[0], self.y_range[1], self.height)
 
-    def map_point(self, pos):
-        if pos is None or pos[0] is None or pos[1] is None:
+    def _normalized_axis(self, value, axis_range):
+        try:
+            raw = float(value)
+            minimum = float(axis_range[0])
+            maximum = float(axis_range[1])
+        except (TypeError, ValueError, IndexError):
             return None
-        return self.map_x(pos[0]), self.map_y(pos[1])
+        if maximum <= minimum:
+            return 0.0
+        fraction = (raw - minimum) / (maximum - minimum)
+        if fraction != fraction:
+            return 0.0
+        if fraction <= 0.0:
+            return 0.0
+        if fraction >= 1.0:
+            return 1.0
+        return fraction
+
+    def _map_point_with_layout(self, x, y):
+        try:
+            monitors = self.layout_provider()
+        except Exception:
+            return None
+        if not monitors:
+            return None
+        u = self._normalized_axis(x, self.x_range)
+        v = self._normalized_axis(y, self.y_range)
+        if u is None or v is None:
+            return None
+        try:
+            mapped = layout.map_touch_to_abs(
+                u,
+                v,
+                monitors,
+                self.width,
+                self.height,
+                connector=self.output_connector,
+            )
+            return int(mapped[0]), int(mapped[1])
+        except Exception:
+            return None
+
+    def map_point(self, pos):
+        if pos is None:
+            return None
+        try:
+            x = pos[0]
+            y = pos[1]
+        except (TypeError, IndexError):
+            return None
+        if x is None or y is None:
+            return None
+        if self.layout_provider is not None:
+            mapped = self._map_point_with_layout(x, y)
+            if mapped is not None:
+                return mapped
+        return self.map_x(x), self.map_y(y)
 
     def distance(self, pos_a, pos_b):
         mapped_a = self.map_point(pos_a)
