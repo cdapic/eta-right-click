@@ -167,13 +167,17 @@ class SettingsWindow(_WindowBase):
         save_btn.connect("clicked", self._on_save)
         btn_box.pack_end(save_btn, False, False, 0)
 
-        cancel_btn = Gtk.Button(label=_("Cancel"))
-        cancel_btn.connect("clicked", lambda _: Gtk.main_quit())
-        btn_box.pack_end(cancel_btn, False, False, 0)
+        close_btn = Gtk.Button(label=_("Close"))
+        close_btn.connect("clicked", lambda _: Gtk.main_quit())
+        btn_box.pack_end(close_btn, False, False, 0)
 
         reset_btn = Gtk.Button(label=_("Reset"))
         reset_btn.connect("clicked", self._on_reset)
         btn_box.pack_end(reset_btn, False, False, 0)
+
+        self.status_label = Gtk.Label(label="")
+        self.status_label.set_xalign(0)
+        vbox.pack_start(self.status_label, False, False, 0)
 
     def _load_config(self):
         loaded = config.load_config(CONFIG_PATH)
@@ -186,6 +190,7 @@ class SettingsWindow(_WindowBase):
         self.filter = loaded["event_filter"]
 
     def _on_save(self, _btn):
+        self.status_label.set_text("")
         timeout = int(self.timeout_spin.get_value())
         threshold = int(self.threshold_spin.get_value())
 
@@ -223,9 +228,10 @@ class SettingsWindow(_WindowBase):
             dialog.destroy()
             return
 
-        Gtk.main_quit()
+        self.status_label.set_text(_("Saved. Service restarting..."))
 
     def _on_reset(self, _btn):
+        self.status_label.set_text("")
         self.timeout_spin.set_value(700)
         self.threshold_spin.set_value(20)
         self.radio_hold.set_active(True)

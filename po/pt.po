@@ -59,8 +59,11 @@ msgid "Save"
 msgstr "Guardar"
 
 #: src/gui/main.py:102
-msgid "Cancel"
-msgstr "Cancelar"
+msgid "Close"
+msgstr "Fechar"
+
+msgid "Saved. Service restarting..."
+msgstr "Guardado. A reiniciar o serviço..."
 
 #: src/gui/main.py:106
 msgid "Reset"

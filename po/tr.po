@@ -57,8 +57,11 @@ msgid "Save"
 msgstr "Kaydet"
 
 #: src/gui/main.py:102
-msgid "Cancel"
-msgstr "İptal"
+msgid "Close"
+msgstr "Kapat"
+
+msgid "Saved. Service restarting..."
+msgstr "Kaydedildi. Hizmet yeniden başlatılıyor..."
 
 #: src/gui/main.py:106
 msgid "Reset"
