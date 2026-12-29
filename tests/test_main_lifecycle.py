@@ -14,6 +14,7 @@ if SRC not in sys.path:
 from evdev import ecodes as e
 
 import main
+import layout
 
 
 class Ev:
@@ -485,6 +486,35 @@ class DeviceLifecycleTests(unittest.TestCase):
             device.cleanup()
         self.assertTrue(fake.closed)
 
+    def test_reset_handler_clone_ev_key_matches_source_touchscreen(self):
+        # The clone must stay a pure touchscreen: injecting BTN_LEFT/BTN_RIGHT
+        # makes libinput classify it as "pointer touch" and breaks Mutter
+        # pointer emulation / window interactions.
+        fake = FakeInputDevice()
+        device = main.Device(fake)
+        with mock.patch.object(main, "EVENT_FILTER", False), \
+                mock.patch.object(main, "UInput", self.FakeUInput), \
+                mock.patch.object(main, "GLib", self.glib):
+            device.reset_handler()
+            ui = self.FakeUInput.instances[-1]
+            self.assertEqual(ui.events[e.EV_KEY], [e.BTN_TOUCH])
+            self.assertNotIn(e.BTN_LEFT, ui.events[e.EV_KEY])
+            self.assertNotIn(e.BTN_RIGHT, ui.events[e.EV_KEY])
+            device.cleanup()
+
+        caps = touchscreen_caps()
+        del caps[e.EV_KEY]
+        fake_no_keys = FakeInputDevice(caps=caps)
+        device_no_keys = main.Device(fake_no_keys)
+        with mock.patch.object(main, "EVENT_FILTER", False), \
+                mock.patch.object(main, "UInput", self.FakeUInput), \
+                mock.patch.object(main, "GLib", self.glib):
+            device_no_keys.reset_handler()
+            ui = self.FakeUInput.instances[-1]
+            self.assertIn(e.EV_KEY, ui.events)
+            self.assertEqual(ui.events[e.EV_KEY], [])
+            device_no_keys.cleanup()
+
     def test_reset_handler_success_and_failure_state(self):
         path = "/dev/input/event94"
         fake = FakeInputDevice()
@@ -627,6 +657,221 @@ class DeviceLifecycleTests(unittest.TestCase):
             self.assertEqual(device.ui.written, [])
             self.assertEqual(device.ui.syns, 0)
             device.cleanup()
+
+
+class PassthroughTransformTests(unittest.TestCase):
+    LANDSCAPE = [{
+        "x": 0,
+        "y": 0,
+        "width": 1152,
+        "height": 768,
+        "scale": 1.667,
+        "transform": 0,
+        "primary": True,
+        "connectors": ["eDP-1"],
+    }]
+    ROTATE90 = [{
+        "x": 0,
+        "y": 0,
+        "width": 768,
+        "height": 1152,
+        "scale": 1.667,
+        "transform": 1,
+        "primary": True,
+        "connectors": ["eDP-1"],
+    }]
+    ROTATE270 = [{
+        "x": 0,
+        "y": 0,
+        "width": 768,
+        "height": 1152,
+        "scale": 1.667,
+        "transform": 3,
+        "primary": True,
+        "connectors": ["eDP-1"],
+    }]
+
+    def setUp(self):
+        self.FakeUInput = make_fake_uinput_class()
+
+    def make_device(self, events=None):
+        fake = FakeInputDevice()
+        if events is not None:
+            fake.events = list(events)
+        device = main.Device(fake)
+        ui = self.FakeUInput({})
+        device.ui = ui
+        return device, fake, ui
+
+    def sample_events(self):
+        return [
+            Ev(e.EV_ABS, e.ABS_X, 123),
+            Ev(e.EV_ABS, e.ABS_Y, 456),
+            Ev(e.EV_ABS, e.ABS_MT_SLOT, 0),
+            Ev(e.EV_ABS, e.ABS_MT_TRACKING_ID, 10),
+            Ev(e.EV_ABS, e.ABS_MT_POSITION_X, 500),
+            Ev(e.EV_ABS, e.ABS_MT_POSITION_Y, 300),
+            Ev(e.EV_ABS, e.ABS_MT_SLOT, 1),
+            Ev(e.EV_ABS, e.ABS_MT_TRACKING_ID, 11),
+            Ev(e.EV_ABS, e.ABS_MT_POSITION_X, 3000),
+            Ev(e.EV_ABS, e.ABS_MT_POSITION_Y, 1500),
+            Ev(e.EV_ABS, e.ABS_MT_SLOT, 0),
+            Ev(e.EV_ABS, e.ABS_MT_POSITION_X, 520),
+            Ev(e.EV_ABS, e.ABS_MT_POSITION_Y, 320),
+            Ev(e.EV_KEY, e.BTN_TOUCH, 1),
+            Ev(e.EV_SYN, e.SYN_REPORT, 0),
+        ]
+
+    def expected_value(self, device, raw_x, raw_y, code, monitors):
+        xmin, xmax = device.mapper.x_range
+        ymin, ymax = device.mapper.y_range
+        u = (raw_x - xmin) / (xmax - xmin)
+        v = (raw_y - ymin) / (ymax - ymin)
+        u = max(0.0, min(1.0, u))
+        v = max(0.0, min(1.0, v))
+        connector = getattr(device.mapper, "output_connector", None)
+        fx, fy = layout.map_touch_to_desktop_fraction(
+            u, v, monitors, connector=connector
+        )
+        if code in (e.ABS_X, e.ABS_MT_POSITION_X):
+            value = int(round(xmin + fx * (xmax - xmin)))
+            return max(xmin, min(xmax, value))
+        value = int(round(ymin + fy * (ymax - ymin)))
+        return max(ymin, min(ymax, value))
+
+    def assert_written(self, device, written, monitors, events):
+        self.assertEqual(len(written), len(events))
+        raw_xy = [None, None]
+        raw_slot = 0
+        slots = {}
+        for ev, out in zip(events, written):
+            if ev.type == e.EV_ABS:
+                if ev.code == e.ABS_X:
+                    raw_xy[0] = ev.value
+                elif ev.code == e.ABS_Y:
+                    raw_xy[1] = ev.value
+                elif ev.code == e.ABS_MT_SLOT:
+                    raw_slot = ev.value
+                elif ev.code == e.ABS_MT_POSITION_X:
+                    slots.setdefault(raw_slot, [None, None])[0] = ev.value
+                elif ev.code == e.ABS_MT_POSITION_Y:
+                    slots.setdefault(raw_slot, [None, None])[1] = ev.value
+            expected = ev.value
+            if (
+                monitors
+                and ev.type == e.EV_ABS
+                and ev.code in (
+                    e.ABS_X,
+                    e.ABS_Y,
+                    e.ABS_MT_POSITION_X,
+                    e.ABS_MT_POSITION_Y,
+                )
+            ):
+                if ev.code in (e.ABS_X, e.ABS_Y):
+                    raw_x, raw_y = raw_xy
+                else:
+                    pair = slots.get(raw_slot)
+                    raw_x, raw_y = pair if pair is not None else (None, None)
+                if raw_x is not None and raw_y is not None:
+                    expected = self.expected_value(
+                        device, raw_x, raw_y, ev.code, monitors
+                    )
+            self.assertEqual(
+                (out.type, out.code, out.value),
+                (ev.type, ev.code, expected),
+            )
+
+    def test_passthrough_identity_landscape(self):
+        device, _, ui = self.make_device()
+        events = self.sample_events()
+        with mock.patch.object(
+            main, "get_display_layout", return_value=self.LANDSCAPE
+        ):
+            for ev in events:
+                device._write_ui_event(ui, ev)
+        self.assert_written(device, ui.written, self.LANDSCAPE, events)
+        for ev, out in zip(events, ui.written):
+            self.assertEqual(
+                (out.type, out.code, out.value),
+                (ev.type, ev.code, ev.value),
+            )
+
+    def test_passthrough_rotation_transforms_coordinates(self):
+        for monitors in (self.ROTATE90, self.ROTATE270):
+            with self.subTest(transform=monitors[0]["transform"]):
+                device, _, ui = self.make_device()
+                events = self.sample_events()
+                with mock.patch.object(
+                    main, "get_display_layout", return_value=monitors
+                ):
+                    for ev in events:
+                        device._write_ui_event(ui, ev)
+                self.assert_written(device, ui.written, monitors, events)
+                coordinate_events = [
+                    (ev, out)
+                    for ev, out in zip(events, ui.written)
+                    if ev.type == e.EV_ABS
+                    and ev.code in (
+                        e.ABS_X,
+                        e.ABS_Y,
+                        e.ABS_MT_POSITION_X,
+                        e.ABS_MT_POSITION_Y,
+                    )
+                ]
+                self.assertTrue(any(
+                    out.value != ev.value for ev, out in coordinate_events
+                ))
+
+    def test_passthrough_without_layout_or_on_error_writes_original(self):
+        cases = [
+            ("none", mock.patch.object(
+                main, "get_display_layout", return_value=None
+            )),
+            ("empty", mock.patch.object(
+                main, "get_display_layout", return_value=[]
+            )),
+            ("error", mock.patch.object(
+                main, "get_display_layout", side_effect=RuntimeError("no layout")
+            )),
+        ]
+        for name, patcher in cases:
+            with self.subTest(case=name):
+                device, _, ui = self.make_device()
+                events = self.sample_events()
+                with patcher:
+                    for ev in events:
+                        device._write_ui_event(ui, ev)
+                self.assert_written(device, ui.written, None, events)
+                for ev, out in zip(events, ui.written):
+                    self.assertEqual(
+                        (out.type, out.code, out.value),
+                        (ev.type, ev.code, ev.value),
+                    )
+
+    def test_listen_direct_uses_transform_wrapper(self):
+        events = self.sample_events()
+        device, _, ui = self.make_device(events)
+        with mock.patch.object(main, "EVENT_FILTER", True), \
+                mock.patch.object(
+                    main, "get_display_layout", return_value=self.ROTATE90
+                ):
+            device._listen_direct()
+        self.assert_written(device, ui.written, self.ROTATE90, events)
+
+    def test_replay_frames_locked_uses_transform_wrapper(self):
+        from types import SimpleNamespace
+
+        events = self.sample_events()
+        device, _, ui = self.make_device()
+        frames = [SimpleNamespace(timestamp=None, events=tuple(events))]
+        with mock.patch.object(main, "EVENT_FILTER", True), \
+                mock.patch.object(main, "DELAY_MODE", False), \
+                mock.patch.object(
+                    main, "get_display_layout", return_value=self.ROTATE270
+                ):
+            device._replay_frames_locked(frames)
+        self.assertEqual(ui.syns, 1)
+        self.assert_written(device, ui.written, self.ROTATE270, events)
 
 
 if __name__ == "__main__":

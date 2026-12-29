@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+from types import SimpleNamespace
 
 from gi.repository import Gio, GLib
 try:
@@ -478,6 +479,9 @@ class Device:
         self._cleanup_lock = threading.Lock()
         self._timeout_source_id = None
         self._press_time = None
+        self._raw_xy = [None, None]
+        self._raw_slot = 0
+        self._slot_xy = {}
 
         if mapper is None:
             mapper = build_coordinate_mapper(
@@ -573,9 +577,6 @@ class Device:
             if keys is None:
                 keys = []
                 cap[e.EV_KEY] = keys
-            for btn in (e.BTN_RIGHT, e.BTN_LEFT):
-                if btn not in keys:
-                    keys.append(btn)
 
             old_ui = self.ui
             self._ungrab_locked()
@@ -684,6 +685,83 @@ class Device:
         send_ev(e.EV_KEY, btn, 0)
         send_ev(0, 0, 0)
 
+    def _note_raw_event(self, ev):
+        with self._state_lock:
+            if ev.type != e.EV_ABS:
+                return
+            code = ev.code
+            if code == e.ABS_X:
+                self._raw_xy[0] = ev.value
+            elif code == e.ABS_Y:
+                self._raw_xy[1] = ev.value
+            elif code == e.ABS_MT_SLOT:
+                self._raw_slot = ev.value
+            elif code == e.ABS_MT_POSITION_X:
+                slot_xy = self._slot_xy.get(self._raw_slot)
+                if slot_xy is None:
+                    slot_xy = [None, None]
+                    self._slot_xy[self._raw_slot] = slot_xy
+                slot_xy[0] = ev.value
+            elif code == e.ABS_MT_POSITION_Y:
+                slot_xy = self._slot_xy.get(self._raw_slot)
+                if slot_xy is None:
+                    slot_xy = [None, None]
+                    self._slot_xy[self._raw_slot] = slot_xy
+                slot_xy[1] = ev.value
+
+    def _transform_passthrough_event(self, ev):
+        if ev.type != e.EV_ABS:
+            return ev
+        code = ev.code
+        if code not in (
+            e.ABS_X,
+            e.ABS_Y,
+            e.ABS_MT_POSITION_X,
+            e.ABS_MT_POSITION_Y,
+        ):
+            return ev
+        monitors = get_display_layout()
+        if not monitors:
+            return ev
+        if code in (e.ABS_X, e.ABS_Y):
+            raw_x, raw_y = self._raw_xy
+        else:
+            slot_xy = self._slot_xy.get(self._raw_slot)
+            if slot_xy is None:
+                return ev
+            raw_x, raw_y = slot_xy
+        if raw_x is None or raw_y is None:
+            return ev
+        xmin, xmax = self.mapper.x_range
+        ymin, ymax = self.mapper.y_range
+        if xmax <= xmin or ymax <= ymin:
+            return ev
+        u = (float(raw_x) - xmin) / (xmax - xmin)
+        v = (float(raw_y) - ymin) / (ymax - ymin)
+        u = max(0.0, min(1.0, u))
+        v = max(0.0, min(1.0, v))
+        connector = getattr(self.mapper, "output_connector", None)
+        fx, fy = layout.map_touch_to_desktop_fraction(
+            u, v, monitors, connector=connector
+        )
+        if code in (e.ABS_X, e.ABS_MT_POSITION_X):
+            value = int(round(xmin + fx * (xmax - xmin)))
+            value = max(xmin, min(xmax, value))
+        else:
+            value = int(round(ymin + fy * (ymax - ymin)))
+            value = max(ymin, min(ymax, value))
+        return SimpleNamespace(type=ev.type, code=ev.code, value=value)
+
+    def _write_ui_event(self, ui, ev):
+        with self._state_lock:
+            self._note_raw_event(ev)
+            try:
+                out = self._transform_passthrough_event(ev)
+            except Exception as err:
+                debug_log(f"Touch transform failed: {err}")
+                out = ev
+            ui.write_event(out)
+
     def _replay_frames_locked(self, frames):
         if not EVENT_FILTER:
             return
@@ -699,7 +777,7 @@ class Device:
                         time.sleep(delay)
                 last_ts = frame.timestamp
             for ev in frame.events:
-                ui.write_event(ev)
+                self._write_ui_event(ui, ev)
             ui.syn()
 
     def _handle_action_locked(self, action):
@@ -762,22 +840,25 @@ class Device:
                     time.sleep(_time - t)
                 t = _time
             for _ev in _evs:
+                self._note_raw_event(_ev)
                 if self.ui is not None:
-                    self.ui.write_event(_ev)
+                    self._write_ui_event(self.ui, _ev)
             if self.ui is not None:
                 self.ui.syn()
         self.saved_events = []
 
     def _listen_direct(self):
         for ev in self.dev.read_loop():
+            self._note_raw_event(ev)
             if EVENT_FILTER and self.ui is not None:
-                self.ui.write_event(ev)
+                self._write_ui_event(self.ui, ev)
 
     def _listen_gestures(self):
         for ev in self.dev.read_loop():
+            self._note_raw_event(ev)
             if ev.type == e.EV_MSC:
                 if EVENT_FILTER and self.ui is not None:
-                    self.ui.write_event(ev)
+                    self._write_ui_event(self.ui, ev)
                 continue
             with self._state_lock:
                 if self._closed:
